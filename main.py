@@ -475,6 +475,12 @@ class Main(Star):
             yield event.plain_result("无法获取当前房间 ID")
             return
 
+        name = str(name or "").strip()
+        url = str(url or "").strip()
+        if not name or not url:
+            yield event.plain_result("名称和 URL 不能为空")
+            return
+
         templated_url = self._apply_widget_url_template(event, url)
         if not self._is_http_url(templated_url):
             yield event.plain_result("URL 必须是 http:// 或 https:// 开头")
@@ -525,7 +531,8 @@ class Main(Star):
         if not room_id:
             yield event.plain_result("无法获取当前房间 ID")
             return
-        if not widget_id.strip():
+        widget_id = str(widget_id or "").strip()
+        if not widget_id:
             yield event.plain_result("请提供要移除的 widget_id")
             return
 
@@ -729,6 +736,12 @@ class Main(Star):
         room_id = self._resolve_room_id(event)
         if not room_id:
             yield event.plain_result("无法获取当前房间 ID")
+            return
+        widget_id = str(widget_id or "").strip()
+        name = str(name or "").strip()
+        url = str(url or "").strip()
+        if not widget_id or not name or not url:
+            yield event.plain_result("widget_id、名称和 URL 不能为空")
             return
         templated_url = self._apply_widget_url_template(event, url)
         if not self._is_http_url(templated_url):
