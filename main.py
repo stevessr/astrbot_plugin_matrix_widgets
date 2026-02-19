@@ -755,20 +755,39 @@ class Main(Star):
         data = await self._music_request_json("POST", url, data=params, headers=headers)
         if not isinstance(data, dict):
             return []
-        songs = data.get("result", {}).get("songs", [])
+        result_data = data.get("result", {})
+        if not isinstance(result_data, dict):
+            return []
+        songs = result_data.get("songs", [])
+        if not isinstance(songs, list):
+            return []
         results: list[dict] = []
         for song in songs[: self._MUSIC_RESULT_LIMIT]:
+            if not isinstance(song, dict):
+                continue
             song_id = song.get("id")
             if song_id is None:
                 continue
+            artists = song.get("artists", [])
+            artist_text = ""
+            if isinstance(artists, list):
+                artist_text = "/".join(
+                    str(artist.get("name", "") or "")
+                    for artist in artists
+                    if isinstance(artist, dict)
+                )
+            album_data = song.get("album", {})
+            album_name = (
+                str(album_data.get("name", "") or "")
+                if isinstance(album_data, dict)
+                else ""
+            )
             results.append(
                 {
                     "id": str(song_id),
                     "name": song.get("name", ""),
-                    "artist": "/".join(
-                        artist.get("name", "") for artist in song.get("artists", [])
-                    ),
-                    "album": song.get("album", {}).get("name", ""),
+                    "artist": artist_text,
+                    "album": album_name,
                     "platform": "netease",
                     "url": f"https://music.163.com/#/song?id={song_id}",
                     "embed_url": (
@@ -800,19 +819,35 @@ class Main(Star):
         )
         if not isinstance(data, dict):
             return []
-        songs = data.get("data", {}).get("song", {}).get("list", [])
+        data_block = data.get("data", {})
+        if not isinstance(data_block, dict):
+            return []
+        song_block = data_block.get("song", {})
+        if not isinstance(song_block, dict):
+            return []
+        songs = song_block.get("list", [])
+        if not isinstance(songs, list):
+            return []
         results: list[dict] = []
         for song in songs[: self._MUSIC_RESULT_LIMIT]:
+            if not isinstance(song, dict):
+                continue
             song_mid = song.get("songmid")
             if not song_mid:
                 continue
+            singers = song.get("singer", [])
+            singer_text = ""
+            if isinstance(singers, list):
+                singer_text = "/".join(
+                    str(singer.get("name", "") or "")
+                    for singer in singers
+                    if isinstance(singer, dict)
+                )
             results.append(
                 {
                     "id": song_mid,
                     "name": song.get("songname", ""),
-                    "artist": "/".join(
-                        singer.get("name", "") for singer in song.get("singer", [])
-                    ),
+                    "artist": singer_text,
                     "album": song.get("albumname", ""),
                     "platform": "qq",
                     "url": f"https://y.qq.com/n/ryqq/songDetail/{song_mid}",
@@ -847,6 +882,8 @@ class Main(Star):
             return []
         results: list[dict] = []
         for video in data[: self._MUSIC_RESULT_LIMIT]:
+            if not isinstance(video, dict):
+                continue
             if video.get("type") != "video":
                 continue
             video_id = video.get("videoId")
