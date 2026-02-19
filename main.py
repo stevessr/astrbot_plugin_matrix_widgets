@@ -4,45 +4,354 @@ Matrix Widgets Plugin - 提供 Matrix 小组件管理命令
 此插件依赖于 astrbot_plugin_matrix_adapter 提供的 Matrix 客户端。
 """
 
+import asyncio
+import json
+import re
 import secrets
 import urllib.parse
-from typing import TYPE_CHECKING
+from collections import OrderedDict
 
 import aiohttp
 
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star
-
-if TYPE_CHECKING:
-    from astrbot_plugin_matrix_adapter.client import MatrixHTTPClient
+from astrbot.core.star.filter.permission import PermissionType
 
 
 class Main(Star):
+    _MUSIC_RESULT_LIMIT = 10
+    _MUSIC_HTTP_TIMEOUT_SECONDS = 10
+    _MUSIC_HTTP_MAX_RETRIES = 2
+    _MUSIC_HTTP_MAX_CONCURRENCY = 3
+    _MUSIC_CACHE_MAX_KEYS = 200
+    _MUSIC_MODE_MAX_KEYS = 200
+    _MUSIC_KEYWORD_MAX_CHARS = 120
+    _YOUTUBE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{6,20}$")
+    _INVIDIOUS_SEARCH_ENDPOINTS = (
+        "https://inv.nadeko.net/api/v1/search",
+        "https://yewtu.be/api/v1/search",
+        "https://invidious.fdn.fr/api/v1/search",
+    )
+
     def __init__(self, context: Context) -> None:
         super().__init__(context)
         self.context = context
-        # 存储每个用户的搜索结果缓存
-        self._music_cache: dict[str, list[dict]] = {}
-        # 存储每个用户的输出模式偏好 (widget/link)
-        self._music_mode: dict[str, str] = {}
+        self._music_cache: OrderedDict[str, list[dict]] = OrderedDict()
+        self._music_mode: OrderedDict[str, str] = OrderedDict()
+        self._music_http_timeout = aiohttp.ClientTimeout(
+            total=self._MUSIC_HTTP_TIMEOUT_SECONDS
+        )
+        self._music_http_semaphore = asyncio.Semaphore(self._MUSIC_HTTP_MAX_CONCURRENCY)
+        self._music_http_session: aiohttp.ClientSession | None = None
+
+    @staticmethod
+    def _set_lru_value(
+        cache: OrderedDict[str, str] | OrderedDict[str, list[dict]],
+        key: str,
+        value: str | list[dict],
+        max_size: int,
+    ) -> None:
+        cache[key] = value
+        cache.move_to_end(key)
+        while len(cache) > max_size:
+            cache.popitem(last=False)
+
+    @staticmethod
+    def _touch_lru_key(
+        cache: OrderedDict[str, str] | OrderedDict[str, list[dict]], key: str
+    ) -> None:
+        if key in cache:
+            cache.move_to_end(key)
+
+    def _build_music_context_key(self, event: AstrMessageEvent) -> str:
+        platform_id = str(event.get_platform_id() or "")
+        session_id = str(event.get_session_id() or "")
+        sender_id = str(event.get_sender_id() or "")
+        return f"{platform_id}:{session_id}:{sender_id}"
+
+    @classmethod
+    def _normalize_music_keyword(cls, keyword: str) -> str:
+        normalized = str(keyword or "").strip()
+        if len(normalized) > cls._MUSIC_KEYWORD_MAX_CHARS:
+            normalized = normalized[: cls._MUSIC_KEYWORD_MAX_CHARS]
+        return normalized
+
+    @classmethod
+    def _extract_youtube_video_id(cls, value: str) -> str:
+        raw = str(value or "").strip()
+        if not raw:
+            return ""
+        if cls._YOUTUBE_ID_RE.fullmatch(raw):
+            return raw
+
+        candidate_url = raw if "://" in raw else f"https://{raw}"
+        try:
+            parsed = urllib.parse.urlparse(candidate_url)
+        except Exception:
+            return ""
+
+        host = parsed.netloc.lower()
+        path = parsed.path.strip("/")
+        if not host:
+            return ""
+
+        is_short_host = host == "youtu.be" or host.endswith(".youtu.be")
+        if is_short_host:
+            candidate = path.split("/", 1)[0] if path else ""
+            return candidate if cls._YOUTUBE_ID_RE.fullmatch(candidate) else ""
+
+        is_youtube_host = host == "youtube.com" or host.endswith(".youtube.com")
+        if is_youtube_host:
+            if path == "watch":
+                query_ids = urllib.parse.parse_qs(parsed.query).get("v", [])
+                candidate = str(query_ids[0]).strip() if query_ids else ""
+                return candidate if cls._YOUTUBE_ID_RE.fullmatch(candidate) else ""
+
+            for prefix in ("embed/", "shorts/", "live/"):
+                if path.startswith(prefix):
+                    candidate = path[len(prefix) :].split("/", 1)[0]
+                    return candidate if cls._YOUTUBE_ID_RE.fullmatch(candidate) else ""
+
+        return ""
+
+    @staticmethod
+    def _extract_spotify_track_id(value: str) -> str:
+        raw = str(value or "").strip()
+        if len(raw) == 22 and raw.isalnum():
+            return raw
+        if raw.lower().startswith("spotify:track:"):
+            track_id = raw.split(":")[-1].strip()
+            if len(track_id) == 22 and track_id.isalnum():
+                return track_id
+
+        candidate_url = raw if "://" in raw else f"https://{raw}"
+        try:
+            parsed = urllib.parse.urlparse(candidate_url)
+        except Exception:
+            return ""
+
+        host = parsed.netloc.lower()
+        is_spotify_host = host == "spotify.com" or host.endswith(".spotify.com")
+        if not is_spotify_host:
+            return ""
+
+        path = parsed.path.strip("/")
+        path_lower = path.lower()
+        if path_lower.startswith("track/"):
+            track_part = path[6:]
+        elif path_lower.startswith("embed/track/"):
+            track_part = path[12:]
+        else:
+            return ""
+
+        track_id = urllib.parse.unquote(track_part.split("/", 1)[0]).strip()
+        if len(track_id) == 22 and track_id.isalnum():
+            return track_id
+        return ""
+
+    def _set_music_cache(self, key: str, songs: list[dict]) -> None:
+        self._set_lru_value(
+            self._music_cache, key, songs, max_size=self._MUSIC_CACHE_MAX_KEYS
+        )
+
+    def _get_music_cache(self, key: str) -> list[dict]:
+        songs = self._music_cache.get(key, [])
+        self._touch_lru_key(self._music_cache, key)
+        return songs
+
+    def _set_music_mode(self, key: str, mode: str) -> None:
+        self._set_lru_value(
+            self._music_mode, key, mode, max_size=self._MUSIC_MODE_MAX_KEYS
+        )
+
+    def _get_music_mode(self, key: str, default: str = "widget") -> str:
+        mode = self._music_mode.get(key, default)
+        self._touch_lru_key(self._music_mode, key)
+        return mode
+
+    async def _ensure_music_http_session(self) -> aiohttp.ClientSession:
+        if self._music_http_session is None or self._music_http_session.closed:
+            self._music_http_session = aiohttp.ClientSession(
+                timeout=self._music_http_timeout
+            )
+        return self._music_http_session
+
+    async def _close_music_http_session(self) -> None:
+        if self._music_http_session and not self._music_http_session.closed:
+            await self._music_http_session.close()
+        self._music_http_session = None
 
     def _get_matrix_client(self, event: AstrMessageEvent):
         """获取 Matrix 客户端实例"""
         # 检查是否是 Matrix 平台
-        if event.get_platform_name() != "matrix":
+        platform_name = str(event.get_platform_name() or "").strip().lower()
+        if platform_name != "matrix":
             return None
 
         # 尝试从平台适配器获取客户端
         try:
-            for platform in self.context.platform_manager.platform_insts:
-                meta = platform.meta()
-                if meta.name == "matrix" and meta.id == event.get_platform_id():
-                    if hasattr(platform, "client"):
-                        return platform.client
+            platform_manager = getattr(self.context, "platform_manager", None)
+            if platform_manager is None:
+                return None
+            target_platform_id = str(event.get_platform_id() or "")
+            get_insts = getattr(platform_manager, "get_insts", None)
+            if callable(get_insts):
+                try:
+                    platforms = get_insts()
+                except Exception:
+                    platforms = getattr(platform_manager, "platform_insts", [])
+            else:
+                platforms = getattr(platform_manager, "platform_insts", [])
+            fallback_client = None
+            for platform in platforms:
+                try:
+                    meta = platform.meta()
+                except Exception:
+                    continue
+                meta_name = str(getattr(meta, "name", "") or "").strip().lower()
+                if meta_name != "matrix":
+                    continue
+                client = getattr(platform, "client", None)
+                if client is None:
+                    continue
+                platform_id = str(getattr(meta, "id", "") or "")
+                if target_platform_id and platform_id == target_platform_id:
+                    return client
+                if fallback_client is None:
+                    fallback_client = client
+            return fallback_client
         except Exception as e:
             logger.debug(f"获取 Matrix 客户端失败：{e}")
 
+        return None
+
+    def _resolve_sender_display_name(self, event: AstrMessageEvent) -> str:
+        message_obj = getattr(event, "message_obj", None)
+        sender = getattr(message_obj, "sender", None) if message_obj else None
+        nickname = getattr(sender, "nickname", "") if sender else ""
+        if nickname:
+            return str(nickname)
+        return str(event.get_sender_id() or "")
+
+    @staticmethod
+    def _resolve_room_id(event: AstrMessageEvent) -> str | None:
+        room_id = str(event.get_session_id() or "").strip()
+        return room_id or None
+
+    @staticmethod
+    def _is_http_url(url: str) -> bool:
+        normalized = str(url or "").strip().lower()
+        return normalized.startswith("http://") or normalized.startswith("https://")
+
+    def _apply_widget_url_template(self, event: AstrMessageEvent, url: str) -> str:
+        rendered_url = str(url)
+        replacements = {
+            "$matrix_room_id": str(event.get_session_id() or ""),
+            "$matrix_user_id": str(event.get_sender_id() or ""),
+            "$matrix_display_name": self._resolve_sender_display_name(event),
+        }
+        for placeholder, value in replacements.items():
+            rendered_url = rendered_url.replace(
+                placeholder, urllib.parse.quote(value, safe="")
+            )
+        return rendered_url
+
+    async def _music_request_json(
+        self,
+        method: str,
+        url: str,
+        *,
+        params: dict | None = None,
+        data: dict | None = None,
+        headers: dict | None = None,
+    ) -> dict | list | None:
+        last_error: Exception | None = None
+        for attempt in range(1, self._MUSIC_HTTP_MAX_RETRIES + 2):
+            try:
+                async with self._music_http_semaphore:
+                    session = await self._ensure_music_http_session()
+                    request = session.get if method.upper() == "GET" else session.post
+                    async with request(
+                        url,
+                        params=params,
+                        data=data,
+                        headers=headers,
+                    ) as resp:
+                        if resp.status == 200:
+                            content_type = str(
+                                resp.headers.get("content-type", "")
+                            ).lower()
+                            if "json" not in content_type:
+                                raw_body = (await resp.text()).strip()
+                                if raw_body.startswith("{") or raw_body.startswith("["):
+                                    try:
+                                        return json.loads(raw_body)
+                                    except json.JSONDecodeError as e:
+                                        last_error = e
+                                else:
+                                    # Compatibility for endpoints that may return JSONP.
+                                    jsonp_match = re.match(
+                                        r"^[A-Za-z0-9_$.]+\((.*)\)\s*;?\s*$",
+                                        raw_body,
+                                        re.S,
+                                    )
+                                    if jsonp_match:
+                                        jsonp_payload = jsonp_match.group(1).strip()
+                                        if jsonp_payload.startswith(
+                                            "{"
+                                        ) or jsonp_payload.startswith("["):
+                                            try:
+                                                return json.loads(jsonp_payload)
+                                            except json.JSONDecodeError as e:
+                                                last_error = e
+                                logger.debug(
+                                    "音乐搜索请求返回非 JSON 响应："
+                                    f"status={resp.status}, content-type={content_type}, url={url}"
+                                )
+                                return None
+                            try:
+                                return await resp.json(content_type=None)
+                            except (
+                                aiohttp.ContentTypeError,
+                                ValueError,
+                                TypeError,
+                            ) as e:
+                                last_error = e
+                                logger.debug(
+                                    f"音乐搜索 JSON 解析失败：url={url}, error={e}"
+                                )
+                                if attempt <= self._MUSIC_HTTP_MAX_RETRIES:
+                                    await asyncio.sleep(0.35 * attempt)
+                                    continue
+                                return None
+                        if (
+                            resp.status in {429, 500, 502, 503, 504}
+                            and attempt <= self._MUSIC_HTTP_MAX_RETRIES
+                        ):
+                            await asyncio.sleep(0.35 * attempt)
+                            continue
+                        logger.debug(
+                            f"音乐搜索请求失败：status={resp.status}, url={url}"
+                        )
+                        return None
+            except (
+                aiohttp.ClientError,
+                asyncio.TimeoutError,
+                ValueError,
+                RuntimeError,
+            ) as e:
+                last_error = e
+                if isinstance(
+                    e, (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError)
+                ):
+                    await self._close_music_http_session()
+                if attempt <= self._MUSIC_HTTP_MAX_RETRIES:
+                    await asyncio.sleep(0.35 * attempt)
+                    continue
+
+        if last_error:
+            logger.error(f"音乐搜索请求失败：{url} | {last_error}")
         return None
 
     @filter.command_group("widget")
@@ -50,6 +359,7 @@ class Main(Star):
         """Matrix 小组件管理命令"""
 
     @widget_group.command("list")
+    @filter.permission_type(PermissionType.ADMIN)
     async def widget_list(self, event: AstrMessageEvent):
         """列出当前房间的所有小组件
 
@@ -60,7 +370,10 @@ class Main(Star):
             yield event.plain_result("此命令仅在 Matrix 平台可用")
             return
 
-        room_id = event.get_session_id()
+        room_id = self._resolve_room_id(event)
+        if not room_id:
+            yield event.plain_result("无法获取当前房间 ID")
+            return
 
         try:
             widgets = await client.get_widgets(room_id)
@@ -80,7 +393,9 @@ class Main(Star):
 
                 lines.append(f"- **{name}** (`{widget_id}`)")
                 lines.append(f"  类型：{widget_type}")
-                lines.append(f"  URL: {url[:50]}..." if len(url) > 50 else f"  URL: {url}")
+                lines.append(
+                    f"  URL: {url[:50]}..." if len(url) > 50 else f"  URL: {url}"
+                )
                 lines.append(f"  创建者：{creator}")
                 lines.append("")
 
@@ -91,7 +406,14 @@ class Main(Star):
             yield event.plain_result(f"获取小组件列表失败：{e}")
 
     @widget_group.command("add")
-    async def widget_add(self, event: AstrMessageEvent, name: str, url: str, widget_type: str = "customwidget"):
+    @filter.permission_type(PermissionType.ADMIN)
+    async def widget_add(
+        self,
+        event: AstrMessageEvent,
+        name: str,
+        url: str,
+        widget_type: str = "customwidget",
+    ):
         """添加小组件到当前房间
 
         用法：/widget add <名称> <URL> [类型]
@@ -100,6 +422,11 @@ class Main(Star):
             name: 小组件显示名称
             url: 小组件 URL
             widget_type: 小组件类型 (默认：customwidget)
+
+        URL 模板变量：
+            $matrix_room_id - 当前房间 ID
+            $matrix_user_id - 当前用户 ID
+            $matrix_display_name - 用户显示名称
 
         示例：
             /widget add "我的网页" https://example.com
@@ -110,26 +437,33 @@ class Main(Star):
             yield event.plain_result("此命令仅在 Matrix 平台可用")
             return
 
-        room_id = event.get_session_id()
+        room_id = self._resolve_room_id(event)
+        if not room_id:
+            yield event.plain_result("无法获取当前房间 ID")
+            return
+
+        templated_url = self._apply_widget_url_template(event, url)
+        if not self._is_http_url(templated_url):
+            yield event.plain_result("URL 必须是 http:// 或 https:// 开头")
+            return
 
         # 生成唯一的 widget ID
         widget_id = f"astrbot_{secrets.token_hex(8)}"
 
         try:
-            result = await client.add_widget(
+            await client.add_widget(
                 room_id=room_id,
                 widget_id=widget_id,
                 widget_type=widget_type,
-                url=url,
+                url=templated_url,
                 name=name,
             )
 
-            event_id = result.get("event_id", "unknown")
             yield event.plain_result(
                 f"已添加小组件 **{name}**\n"
                 f"ID: `{widget_id}`\n"
                 f"类型：{widget_type}\n"
-                f"URL: {url}"
+                f"URL: {templated_url}"
             )
 
         except Exception as e:
@@ -137,6 +471,7 @@ class Main(Star):
             yield event.plain_result(f"添加小组件失败：{e}")
 
     @widget_group.command("remove")
+    @filter.permission_type(PermissionType.ADMIN)
     async def widget_remove(self, event: AstrMessageEvent, widget_id: str):
         """从当前房间移除小组件
 
@@ -153,7 +488,13 @@ class Main(Star):
             yield event.plain_result("此命令仅在 Matrix 平台可用")
             return
 
-        room_id = event.get_session_id()
+        room_id = self._resolve_room_id(event)
+        if not room_id:
+            yield event.plain_result("无法获取当前房间 ID")
+            return
+        if not widget_id.strip():
+            yield event.plain_result("请提供要移除的 widget_id")
+            return
 
         try:
             await client.remove_widget(room_id, widget_id)
@@ -164,6 +505,7 @@ class Main(Star):
             yield event.plain_result(f"移除小组件失败：{e}")
 
     @widget_group.command("jitsi")
+    @filter.permission_type(PermissionType.ADMIN)
     async def widget_jitsi(self, event: AstrMessageEvent, room_name: str = ""):
         """快速添加 Jitsi 视频会议小组件
 
@@ -181,7 +523,10 @@ class Main(Star):
             yield event.plain_result("此命令仅在 Matrix 平台可用")
             return
 
-        room_id = event.get_session_id()
+        room_id = self._resolve_room_id(event)
+        if not room_id:
+            yield event.plain_result("无法获取当前房间 ID")
+            return
 
         # 生成房间名
         if not room_name:
@@ -214,6 +559,7 @@ class Main(Star):
             yield event.plain_result(f"添加 Jitsi 小组件失败：{e}")
 
     @widget_group.command("etherpad")
+    @filter.permission_type(PermissionType.ADMIN)
     async def widget_etherpad(self, event: AstrMessageEvent, pad_name: str = ""):
         """快速添加 Etherpad 协作文档小组件
 
@@ -231,7 +577,10 @@ class Main(Star):
             yield event.plain_result("此命令仅在 Matrix 平台可用")
             return
 
-        room_id = event.get_session_id()
+        room_id = self._resolve_room_id(event)
+        if not room_id:
+            yield event.plain_result("无法获取当前房间 ID")
+            return
 
         # 生成文档名
         if not pad_name:
@@ -261,6 +610,7 @@ class Main(Star):
             yield event.plain_result(f"添加 Etherpad 小组件失败：{e}")
 
     @widget_group.command("youtube")
+    @filter.permission_type(PermissionType.ADMIN)
     async def widget_youtube(self, event: AstrMessageEvent, video_id: str):
         """添加 YouTube 视频小组件
 
@@ -278,14 +628,15 @@ class Main(Star):
             yield event.plain_result("此命令仅在 Matrix 平台可用")
             return
 
-        room_id = event.get_session_id()
+        room_id = self._resolve_room_id(event)
+        if not room_id:
+            yield event.plain_result("无法获取当前房间 ID")
+            return
 
-        # 从 URL 提取视频 ID
-        if "youtube.com" in video_id or "youtu.be" in video_id:
-            if "v=" in video_id:
-                video_id = video_id.split("v=")[1].split("&")[0]
-            elif "youtu.be/" in video_id:
-                video_id = video_id.split("youtu.be/")[1].split("?")[0]
+        video_id = self._extract_youtube_video_id(video_id)
+        if not video_id:
+            yield event.plain_result("无效的 YouTube 视频 ID 或 URL")
+            return
 
         widget_id = f"youtube_{secrets.token_hex(8)}"
         youtube_url = f"https://www.youtube.com/embed/{video_id}"
@@ -310,6 +661,7 @@ class Main(Star):
             yield event.plain_result(f"添加 YouTube 小组件失败：{e}")
 
     @widget_group.command("custom")
+    @filter.permission_type(PermissionType.ADMIN)
     async def widget_custom(
         self,
         event: AstrMessageEvent,
@@ -341,14 +693,21 @@ class Main(Star):
             yield event.plain_result("此命令仅在 Matrix 平台可用")
             return
 
-        room_id = event.get_session_id()
+        room_id = self._resolve_room_id(event)
+        if not room_id:
+            yield event.plain_result("无法获取当前房间 ID")
+            return
+        templated_url = self._apply_widget_url_template(event, url)
+        if not self._is_http_url(templated_url):
+            yield event.plain_result("URL 必须是 http:// 或 https:// 开头")
+            return
 
         try:
-            result = await client.add_widget(
+            await client.add_widget(
                 room_id=room_id,
                 widget_id=widget_id,
                 widget_type=widget_type,
-                url=url,
+                url=templated_url,
                 name=name,
             )
 
@@ -356,7 +715,7 @@ class Main(Star):
                 f"已添加自定义小组件 **{name}**\n"
                 f"ID: `{widget_id}`\n"
                 f"类型：{widget_type}\n"
-                f"URL: {url}"
+                f"URL: {templated_url}"
             )
 
         except Exception as e:
@@ -371,80 +730,96 @@ class Main(Star):
 
     async def _search_netease(self, keyword: str) -> list[dict]:
         """网易云音乐搜索"""
+        keyword = self._normalize_music_keyword(keyword)
+        if not keyword:
+            return []
         url = "https://music.163.com/api/search/get/web"
         params = {
             "s": keyword,
             "type": 1,
             "offset": 0,
-            "limit": 10,
+            "limit": self._MUSIC_RESULT_LIMIT,
         }
         headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
             "Referer": "https://music.163.com/",
         }
-        try:
-            async with aiohttp.ClientSession() as session:
-                async with session.post(url, data=params, headers=headers) as resp:
-                    if resp.status != 200:
-                        return []
-                    data = await resp.json()
-                    songs = data.get("result", {}).get("songs", [])
-                    return [
-                        {
-                            "id": str(song["id"]),
-                            "name": song["name"],
-                            "artist": "/".join(a["name"] for a in song.get("artists", [])),
-                            "album": song.get("album", {}).get("name", ""),
-                            "platform": "netease",
-                            "url": f"https://music.163.com/#/song?id={song['id']}",
-                            "embed_url": f"https://music.163.com/outchain/player?type=2&id={song['id']}&auto=1&height=66",
-                        }
-                        for song in songs
-                    ]
-        except Exception as e:
-            logger.error(f"网易云音乐搜索失败：{e}")
+        data = await self._music_request_json("POST", url, data=params, headers=headers)
+        if not isinstance(data, dict):
             return []
+        songs = data.get("result", {}).get("songs", [])
+        results: list[dict] = []
+        for song in songs[: self._MUSIC_RESULT_LIMIT]:
+            song_id = song.get("id")
+            if song_id is None:
+                continue
+            results.append(
+                {
+                    "id": str(song_id),
+                    "name": song.get("name", ""),
+                    "artist": "/".join(
+                        artist.get("name", "") for artist in song.get("artists", [])
+                    ),
+                    "album": song.get("album", {}).get("name", ""),
+                    "platform": "netease",
+                    "url": f"https://music.163.com/#/song?id={song_id}",
+                    "embed_url": (
+                        "https://music.163.com/outchain/player?"
+                        f"type=2&id={song_id}&auto=1&height=66"
+                    ),
+                }
+            )
+        return results
 
     async def _search_qq(self, keyword: str) -> list[dict]:
         """QQ 音乐搜索"""
+        keyword = self._normalize_music_keyword(keyword)
+        if not keyword:
+            return []
         url = "https://c.y.qq.com/soso/fcgi-bin/client_search_cp"
         params = {
             "w": keyword,
             "format": "json",
             "p": 1,
-            "n": 10,
+            "n": self._MUSIC_RESULT_LIMIT,
         }
         headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
             "Referer": "https://y.qq.com/",
         }
-        try:
-            async with aiohttp.ClientSession() as session:
-                async with session.get(url, params=params, headers=headers) as resp:
-                    if resp.status != 200:
-                        return []
-                    data = await resp.json()
-                    songs = data.get("data", {}).get("song", {}).get("list", [])
-                    return [
-                        {
-                            "id": song["songmid"],
-                            "name": song["songname"],
-                            "artist": "/".join(s["name"] for s in song.get("singer", [])),
-                            "album": song.get("albumname", ""),
-                            "platform": "qq",
-                            "url": f"https://y.qq.com/n/ryqq/songDetail/{song['songmid']}",
-                            "embed_url": f"https://i.y.qq.com/v8/playsong.html?songmid={song['songmid']}&type=0",
-                        }
-                        for song in songs
-                    ]
-        except Exception as e:
-            logger.error(f"QQ 音乐搜索失败：{e}")
+        data = await self._music_request_json(
+            "GET", url, params=params, headers=headers
+        )
+        if not isinstance(data, dict):
             return []
+        songs = data.get("data", {}).get("song", {}).get("list", [])
+        results: list[dict] = []
+        for song in songs[: self._MUSIC_RESULT_LIMIT]:
+            song_mid = song.get("songmid")
+            if not song_mid:
+                continue
+            results.append(
+                {
+                    "id": song_mid,
+                    "name": song.get("songname", ""),
+                    "artist": "/".join(
+                        singer.get("name", "") for singer in song.get("singer", [])
+                    ),
+                    "album": song.get("albumname", ""),
+                    "platform": "qq",
+                    "url": f"https://y.qq.com/n/ryqq/songDetail/{song_mid}",
+                    "embed_url": (
+                        f"https://i.y.qq.com/v8/playsong.html?songmid={song_mid}&type=0"
+                    ),
+                }
+            )
+        return results
 
     async def _search_youtube(self, keyword: str) -> list[dict]:
         """YouTube 音乐搜索 (使用 Invidious API)"""
-        # 使用公共 Invidious 实例进行搜索
-        url = "https://inv.nadeko.net/api/v1/search"
+        keyword = self._normalize_music_keyword(keyword)
+        if not keyword:
+            return []
         params = {
             "q": keyword,
             "type": "video",
@@ -452,39 +827,45 @@ class Main(Star):
         headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
         }
-        try:
-            async with aiohttp.ClientSession() as session:
-                async with session.get(url, params=params, headers=headers) as resp:
-                    if resp.status != 200:
-                        return []
-                    data = await resp.json()
-                    return [
-                        {
-                            "id": video["videoId"],
-                            "name": video["title"],
-                            "artist": video.get("author", ""),
-                            "album": "",
-                            "platform": "youtube",
-                            "url": f"https://www.youtube.com/watch?v={video['videoId']}",
-                            "embed_url": f"https://www.youtube.com/embed/{video['videoId']}",
-                        }
-                        for video in data[:10]
-                        if video.get("type") == "video"
-                    ]
-        except Exception as e:
-            logger.error(f"YouTube 搜索失败：{e}")
+        data: list | dict | None = None
+        for endpoint in self._INVIDIOUS_SEARCH_ENDPOINTS:
+            data = await self._music_request_json(
+                "GET", endpoint, params=params, headers=headers
+            )
+            if isinstance(data, list):
+                break
+            logger.debug(f"Invidious endpoint unavailable: {endpoint}")
+        if not isinstance(data, list):
             return []
+        results: list[dict] = []
+        for video in data[: self._MUSIC_RESULT_LIMIT]:
+            if video.get("type") != "video":
+                continue
+            video_id = video.get("videoId")
+            if not video_id:
+                continue
+            results.append(
+                {
+                    "id": video_id,
+                    "name": video.get("title", ""),
+                    "artist": video.get("author", ""),
+                    "album": "",
+                    "platform": "youtube",
+                    "url": f"https://www.youtube.com/watch?v={video_id}",
+                    "embed_url": f"https://www.youtube.com/embed/{video_id}",
+                }
+            )
+        return results
 
     async def _search_spotify(self, keyword: str) -> list[dict]:
         """Spotify 搜索 (使用公开 embed 链接)"""
+        keyword = self._normalize_music_keyword(keyword)
+        if not keyword:
+            return []
         # Spotify 不提供公开 API，使用搜索结果页面
         # 这里只提供直接输入 track ID 的方式
         # 如果输入看起来像 Spotify URL 或 track ID，直接返回
-        track_id = None
-        if "spotify.com/track/" in keyword:
-            track_id = keyword.split("spotify.com/track/")[1].split("?")[0]
-        elif len(keyword) == 22 and keyword.isalnum():
-            track_id = keyword
+        track_id = self._extract_spotify_track_id(keyword)
 
         if track_id:
             return [
@@ -524,9 +905,13 @@ class Main(Star):
         示例：
             /music netease 周杰伦 稻香
         """
-        user_id = event.get_sender_id()
+        keyword = self._normalize_music_keyword(keyword)
+        if not keyword:
+            yield event.plain_result("关键词不能为空")
+            return
+        music_key = self._build_music_context_key(event)
         songs = await self._search_netease(keyword)
-        self._music_cache[user_id] = songs
+        self._set_music_cache(music_key, songs)
         yield event.plain_result(self._format_search_results(songs, "网易云音乐"))
 
     @music_group.command("qq")
@@ -538,9 +923,13 @@ class Main(Star):
         示例：
             /music qq 林俊杰 江南
         """
-        user_id = event.get_sender_id()
+        keyword = self._normalize_music_keyword(keyword)
+        if not keyword:
+            yield event.plain_result("关键词不能为空")
+            return
+        music_key = self._build_music_context_key(event)
         songs = await self._search_qq(keyword)
-        self._music_cache[user_id] = songs
+        self._set_music_cache(music_key, songs)
         yield event.plain_result(self._format_search_results(songs, "QQ 音乐"))
 
     @music_group.command("youtube")
@@ -552,9 +941,13 @@ class Main(Star):
         示例：
             /music youtube lofi hip hop
         """
-        user_id = event.get_sender_id()
+        keyword = self._normalize_music_keyword(keyword)
+        if not keyword:
+            yield event.plain_result("关键词不能为空")
+            return
+        music_key = self._build_music_context_key(event)
         songs = await self._search_youtube(keyword)
-        self._music_cache[user_id] = songs
+        self._set_music_cache(music_key, songs)
         yield event.plain_result(self._format_search_results(songs, "YouTube"))
 
     @music_group.command("spotify")
@@ -567,14 +960,15 @@ class Main(Star):
             /music spotify 4uLU6hMCjMI75M1A2tKUQC
             /music spotify https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC
         """
-        user_id = event.get_sender_id()
+        music_key = self._build_music_context_key(event)
         songs = await self._search_spotify(track_id_or_url)
         if songs:
-            self._music_cache[user_id] = songs
+            self._set_music_cache(music_key, songs)
+            first_song_url = str(songs[0].get("url", "") or "")
             yield event.plain_result(
                 f"已识别 Spotify 曲目\n"
                 f"使用 `/music play 1` 播放\n"
-                f"链接：{songs[0]['url']}"
+                f"链接：{first_song_url or '-'}"
             )
         else:
             yield event.plain_result(
@@ -597,12 +991,13 @@ class Main(Star):
             /music mode widget
             /music mode link
         """
-        user_id = event.get_sender_id()
+        music_key = self._build_music_context_key(event)
+        mode = str(mode or "").strip().lower()
         if mode not in ("widget", "link"):
             yield event.plain_result("模式必须是 `widget` 或 `link`")
             return
 
-        self._music_mode[user_id] = mode
+        self._set_music_mode(music_key, mode)
         mode_name = "小组件模式" if mode == "widget" else "链接模式"
         yield event.plain_result(f"已切换到 **{mode_name}**")
 
@@ -615,8 +1010,8 @@ class Main(Star):
         示例：
             /music play 1
         """
-        user_id = event.get_sender_id()
-        songs = self._music_cache.get(user_id, [])
+        music_key = self._build_music_context_key(event)
+        songs = self._get_music_cache(music_key)
 
         if not songs:
             yield event.plain_result("请先搜索歌曲，例如：`/music netease 周杰伦`")
@@ -627,7 +1022,12 @@ class Main(Star):
             return
 
         song = songs[index - 1]
-        mode = self._music_mode.get(user_id, "widget")
+        mode = self._get_music_mode(music_key, "widget")
+        song_name = str(song.get("name", "未知歌曲") or "未知歌曲")
+        song_artist = str(song.get("artist", "") or "")
+        song_platform = str(song.get("platform", "unknown") or "unknown")
+        song_url = str(song.get("url", "") or "").strip()
+        song_embed_url = str(song.get("embed_url", "") or "").strip()
 
         if mode == "link":
             # 链接模式：直接发送播放链接
@@ -637,39 +1037,55 @@ class Main(Star):
                 "youtube": "YouTube",
                 "spotify": "Spotify",
             }
-            platform_name = platform_names.get(song["platform"], song["platform"])
+            platform_name = platform_names.get(song_platform, song_platform)
             yield event.plain_result(
-                f"**{song['name']}**\n"
-                f"歌手：{song['artist']}\n"
+                f"**{song_name}**\n"
+                f"歌手：{song_artist}\n"
                 f"平台：{platform_name}\n"
-                f"链接：{song['url']}"
+                f"链接：{song_url or '-'}"
             )
         else:
             # 小组件模式：添加播放器小组件
+            if not song_embed_url:
+                yield event.plain_result(
+                    f"该歌曲缺少可嵌入播放地址，已回退为链接模式\n"
+                    f"**{song_name}** - {song_artist}\n"
+                    f"链接：{song_url or '-'}"
+                )
+                return
             client = self._get_matrix_client(event)
             if not client:
                 # 非 Matrix 平台时回退到链接模式
                 yield event.plain_result(
-                    f"**{song['name']}** - {song['artist']}\n"
-                    f"链接：{song['url']}"
+                    f"**{song_name}** - {song_artist}\n链接：{song_url or '-'}"
                 )
                 return
 
-            room_id = event.get_session_id()
-            widget_id = f"music_{song['platform']}_{secrets.token_hex(8)}"
+            room_id = self._resolve_room_id(event)
+            if not room_id:
+                yield event.plain_result(
+                    f"**{song_name}** - {song_artist}\n链接：{song_url or '-'}"
+                )
+                return
+            platform_slug = re.sub(r"[^a-z0-9_-]+", "_", song_platform.lower()).strip(
+                "_"
+            )
+            if not platform_slug:
+                platform_slug = "unknown"
+            widget_id = f"music_{platform_slug}_{secrets.token_hex(8)}"
 
             try:
                 await client.add_widget(
                     room_id=room_id,
                     widget_id=widget_id,
                     widget_type="customwidget",
-                    url=song["embed_url"],
-                    name=f"♪ {song['name']} - {song['artist']}",
+                    url=song_embed_url,
+                    name=f"♪ {song_name} - {song_artist}",
                 )
 
                 yield event.plain_result(
                     f"已添加音乐小组件\n"
-                    f"**{song['name']}** - {song['artist']}\n"
+                    f"**{song_name}** - {song_artist}\n"
                     f"Widget ID: `{widget_id}`"
                 )
             except Exception as e:
@@ -677,12 +1093,14 @@ class Main(Star):
                 # 失败时回退到链接模式
                 yield event.plain_result(
                     f"添加小组件失败，发送链接:\n"
-                    f"**{song['name']}** - {song['artist']}\n"
-                    f"链接：{song['url']}"
+                    f"**{song_name}** - {song_artist}\n"
+                    f"链接：{song_url or '-'}"
                 )
 
     @music_group.command("search")
-    async def music_search(self, event: AstrMessageEvent, keyword: str, platform: str = "netease"):
+    async def music_search(
+        self, event: AstrMessageEvent, keyword: str, platform: str = "netease"
+    ):
         """统一音乐搜索
 
         用法：/music search <关键词> [平台]
@@ -695,7 +1113,11 @@ class Main(Star):
             /music search 周杰伦
             /music search Taylor Swift youtube
         """
-        user_id = event.get_sender_id()
+        keyword = self._normalize_music_keyword(keyword)
+        if not keyword:
+            yield event.plain_result("关键词不能为空")
+            return
+        music_key = self._build_music_context_key(event)
 
         platform = platform.lower()
         if platform in ("netease", "163", "网易"):
@@ -709,10 +1131,14 @@ class Main(Star):
             platform_name = "YouTube"
         else:
             yield event.plain_result(
-                f"不支持的平台：{platform}\n"
-                "支持的平台：netease, qq, youtube"
+                f"不支持的平台：{platform}\n支持的平台：netease, qq, youtube"
             )
             return
 
-        self._music_cache[user_id] = songs
+        self._set_music_cache(music_key, songs)
         yield event.plain_result(self._format_search_results(songs, platform_name))
+
+    async def terminate(self):
+        await self._close_music_http_session()
+        self._music_cache.clear()
+        self._music_mode.clear()

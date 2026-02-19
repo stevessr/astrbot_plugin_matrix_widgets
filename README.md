@@ -11,6 +11,7 @@ Matrix 小组件管理插件，提供在房间内添加、删除和管理小组�
 
 ### 小组件管理 `/widget`
 
+- 该组命令需要管理员权限
 - `list` 列出当前房间小组件
 - `add <name> <url> [type]` 添加小组件
 - `remove <widget_id>` 移除小组件
@@ -57,9 +58,9 @@ Matrix 小组件管理插件，提供在房间内添加、删除和管理小组�
 
 ## 说明
 
-- 小组件命令仅在 Matrix 平台生效。
+- 小组件命令仅在 Matrix 平台生效，且需要管理员权限。
 - 音乐点歌支持两种模式：
   - `widget` (默认): 添加嵌入式播放器小组件到房间
   - `link`: 直接发送播放链接到聊天
 - 非 Matrix 平台使用点歌功能时会自动回退到链接模式。
-- `custom` 命令支持 URL 模板变量：`$matrix_room_id`、`$matrix_user_id`、`$matrix_display_name`。
+- `add`/`custom` 命令支持 URL 模板变量：`$matrix_room_id`、`$matrix_user_id`、`$matrix_display_name`（替换值会进行 URL 编码）。
