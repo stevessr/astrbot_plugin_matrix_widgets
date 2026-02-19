@@ -18,6 +18,8 @@ from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star
 from astrbot.core.star.filter.permission import PermissionType
 
+from astrbot_plugin_matrix_adapter.utils import MatrixUtils
+
 
 class Main(Star):
     _MUSIC_RESULT_LIMIT = 10
@@ -34,9 +36,10 @@ class Main(Star):
         "https://invidious.fdn.fr/api/v1/search",
     )
 
-    def __init__(self, context: Context) -> None:
-        super().__init__(context)
+    def __init__(self, context: Context, config: dict | None = None) -> None:
+        super().__init__(context, config)
         self.context = context
+        self.config = config or {}
         self._music_cache: OrderedDict[str, list[dict]] = OrderedDict()
         self._music_mode: OrderedDict[str, str] = OrderedDict()
         self._music_http_timeout = aiohttp.ClientTimeout(
@@ -205,43 +208,13 @@ class Main(Star):
 
     def _get_matrix_client(self, event: AstrMessageEvent):
         """获取 Matrix 客户端实例"""
-        # 检查是否是 Matrix 平台
         platform_name = str(event.get_platform_name() or "").strip().lower()
         if platform_name != "matrix":
             return None
 
-        # 尝试从平台适配器获取客户端
         try:
-            platform_manager = getattr(self.context, "platform_manager", None)
-            if platform_manager is None:
-                return None
             target_platform_id = str(event.get_platform_id() or "")
-            get_insts = getattr(platform_manager, "get_insts", None)
-            if callable(get_insts):
-                try:
-                    platforms = get_insts()
-                except Exception:
-                    platforms = getattr(platform_manager, "platform_insts", [])
-            else:
-                platforms = getattr(platform_manager, "platform_insts", [])
-            fallback_client = None
-            for platform in platforms:
-                try:
-                    meta = platform.meta()
-                except Exception:
-                    continue
-                meta_name = str(getattr(meta, "name", "") or "").strip().lower()
-                if meta_name != "matrix":
-                    continue
-                client = getattr(platform, "client", None)
-                if client is None:
-                    continue
-                platform_id = str(getattr(meta, "id", "") or "")
-                if target_platform_id and platform_id == target_platform_id:
-                    return client
-                if fallback_client is None:
-                    fallback_client = client
-            return fallback_client
+            return MatrixUtils.get_matrix_client(self.context, target_platform_id)
         except Exception as e:
             logger.debug(f"获取 Matrix 客户端失败：{e}")
 
@@ -277,6 +250,70 @@ class Main(Star):
                 placeholder, urllib.parse.quote(value, safe="")
             )
         return rendered_url
+
+    def _builtin_widget_presets(self) -> dict[str, dict]:
+        """内置的小组件预设。"""
+        return {
+            "excalidraw": {
+                "type": "customwidget",
+                "name": "Excalidraw 白板",
+                "url": "https://excalidraw.com/",
+            },
+            "etherpad": {
+                "type": "customwidget",
+                "name": "Etherpad 协作文档",
+                "url": "https://etherpad.wikimedia.org/p/$matrix_room_id",
+            },
+            "drawio": {
+                "type": "customwidget",
+                "name": "Draw.io 白板",
+                "url": "https://embed.diagrams.net/?embed=1&spin=1&proto=json",
+            },
+            "jitsi": {
+                "type": "jitsi",
+                "name": "Jitsi Meeting",
+                "url": "https://meet.jit.si/$matrix_room_id",
+            },
+            "grafana": {
+                "type": "customwidget",
+                "name": "Grafana Dashboard",
+                "url": "https://grafana.example.com/d/$matrix_room_id",
+            },
+        }
+
+    def _get_widget_presets(self) -> dict[str, dict]:
+        presets = dict(self._builtin_widget_presets())
+        custom_presets = self.config.get("widget_presets", {})
+        if isinstance(custom_presets, dict):
+            for key, value in custom_presets.items():
+                preset_key = str(key or "").strip().lower()
+                if not preset_key or not isinstance(value, dict):
+                    continue
+                presets[preset_key] = value
+        return presets
+
+    def _build_preset_widget(
+        self,
+        event: AstrMessageEvent,
+        preset_key: str,
+        custom_name: str = "",
+    ) -> tuple[str, str, str] | None:
+        presets = self._get_widget_presets()
+        preset = presets.get(str(preset_key or "").strip().lower())
+        if not isinstance(preset, dict):
+            return None
+
+        widget_type = str(preset.get("type", "") or "customwidget").strip() or "customwidget"
+        if widget_type == "m.jitsi":
+            widget_type = "jitsi"
+        name_template = str(preset.get("name", "") or "").strip() or "Widget"
+        url_template = str(preset.get("url", "") or "").strip()
+        if not url_template:
+            return None
+
+        widget_name = str(custom_name or "").strip() or name_template
+        widget_url = self._apply_widget_url_template(event, url_template)
+        return widget_type, widget_name, widget_url
 
     async def _music_request_json(
         self,
@@ -437,6 +474,85 @@ class Main(Star):
         except Exception as e:
             logger.error(f"获取小组件列表失败：{e}")
             yield event.plain_result(f"获取小组件列表失败：{e}")
+
+    @widget_group.command("presets")
+    @filter.permission_type(PermissionType.ADMIN)
+    async def widget_presets(self, event: AstrMessageEvent):
+        """列出可用的小组件预设
+
+        用法：/widget presets
+        """
+        if str(event.get_platform_name() or "").strip().lower() != "matrix":
+            yield event.plain_result("此命令仅在 Matrix 平台可用")
+            return
+
+        presets = self._get_widget_presets()
+        if not presets:
+            yield event.plain_result("当前没有可用预设")
+            return
+
+        lines = ["可用 Widget 预设："]
+        for key in sorted(presets.keys()):
+            preset = presets.get(key) or {}
+            name = str(preset.get("name", "") or key)
+            widget_type = str(preset.get("type", "customwidget") or "customwidget")
+            lines.append(f"- `{key}`: {name} ({widget_type})")
+        lines.append("\n用法：/widget addpreset <preset_key> [name]")
+        yield event.plain_result("\n".join(lines))
+
+    @widget_group.command("addpreset")
+    @filter.permission_type(PermissionType.ADMIN)
+    async def widget_addpreset(
+        self,
+        event: AstrMessageEvent,
+        preset_key: str,
+        name: str = "",
+    ):
+        """按预设添加小组件
+
+        用法：/widget addpreset <preset_key> [name]
+        """
+        client = self._get_matrix_client(event)
+        if not client:
+            yield event.plain_result("此命令仅在 Matrix 平台可用")
+            return
+
+        room_id = self._resolve_room_id(event)
+        if not room_id:
+            yield event.plain_result("无法获取当前房间 ID")
+            return
+
+        built = self._build_preset_widget(event, preset_key, name)
+        if not built:
+            yield event.plain_result(
+                f"未找到预设 `{preset_key}`，可使用 `/widget presets` 查看列表"
+            )
+            return
+
+        widget_type, widget_name, widget_url = built
+        if not self._is_http_url(widget_url):
+            yield event.plain_result("预设 URL 必须是 http:// 或 https:// 开头")
+            return
+
+        widget_id = f"astrbot_{secrets.token_hex(8)}"
+        try:
+            await client.add_widget(
+                room_id=room_id,
+                widget_id=widget_id,
+                widget_type=widget_type,
+                url=widget_url,
+                name=widget_name,
+            )
+            yield event.plain_result(
+                f"已添加预设小组件 **{widget_name}**\n"
+                f"预设：`{preset_key}`\n"
+                f"ID: `{widget_id}`\n"
+                f"类型：{widget_type}\n"
+                f"URL: {widget_url}"
+            )
+        except Exception as e:
+            logger.error(f"添加预设小组件失败：{e}")
+            yield event.plain_result(f"添加预设小组件失败：{e}")
 
     @widget_group.command("add")
     @filter.permission_type(PermissionType.ADMIN)
