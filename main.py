@@ -284,9 +284,10 @@ class Main(Star):
                             ).lower()
                             if "json" not in content_type:
                                 raw_body = (await resp.text()).strip()
+                                parsed_payload: dict | list | None = None
                                 if raw_body.startswith("{") or raw_body.startswith("["):
                                     try:
-                                        return json.loads(raw_body)
+                                        parsed_payload = json.loads(raw_body)
                                     except json.JSONDecodeError as e:
                                         last_error = e
                                 else:
@@ -302,9 +303,16 @@ class Main(Star):
                                             "{"
                                         ) or jsonp_payload.startswith("["):
                                             try:
-                                                return json.loads(jsonp_payload)
+                                                parsed_payload = json.loads(
+                                                    jsonp_payload
+                                                )
                                             except json.JSONDecodeError as e:
                                                 last_error = e
+                                if parsed_payload is not None:
+                                    return parsed_payload
+                                if attempt <= self._MUSIC_HTTP_MAX_RETRIES:
+                                    await asyncio.sleep(0.35 * attempt)
+                                    continue
                                 logger.debug(
                                     "音乐搜索请求返回非 JSON 响应："
                                     f"status={resp.status}, content-type={content_type}, url={url}"
@@ -888,9 +896,12 @@ class Main(Star):
 
         lines = [f"**{platform} 搜索结果:**\n"]
         for i, song in enumerate(songs, 1):
-            artist = f" - {song['artist']}" if song["artist"] else ""
-            album = f" [{song['album']}]" if song["album"] else ""
-            lines.append(f"{i}. **{song['name']}**{artist}{album}")
+            name = str(song.get("name", "") or "")
+            artist_name = str(song.get("artist", "") or "")
+            album_name = str(song.get("album", "") or "")
+            artist = f" - {artist_name}" if artist_name else ""
+            album = f" [{album_name}]" if album_name else ""
+            lines.append(f"{i}. **{name or 'Unknown'}**{artist}{album}")
 
         lines.append("\n使用 `/music play <序号>` 播放歌曲")
         lines.append("使用 `/music mode widget|link` 切换输出模式")
