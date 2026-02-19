@@ -137,12 +137,20 @@ class Main(Star):
             return ""
 
         path = parsed.path.strip("/")
-        path_lower = path.lower()
-        if path_lower.startswith("track/"):
-            track_part = path[6:]
-        elif path_lower.startswith("embed/track/"):
-            track_part = path[12:]
-        else:
+        segments = [segment for segment in path.split("/") if segment]
+        if segments and segments[0].lower().startswith("intl-"):
+            segments = segments[1:]
+
+        track_part = ""
+        if len(segments) >= 2 and segments[0].lower() == "track":
+            track_part = segments[1]
+        elif (
+            len(segments) >= 3
+            and segments[0].lower() == "embed"
+            and segments[1].lower() == "track"
+        ):
+            track_part = segments[2]
+        if not track_part:
             return ""
 
         track_id = urllib.parse.unquote(track_part.split("/", 1)[0]).strip()
