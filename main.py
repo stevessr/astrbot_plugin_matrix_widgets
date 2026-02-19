@@ -77,6 +77,12 @@ class Main(Star):
             normalized = normalized[: cls._MUSIC_KEYWORD_MAX_CHARS]
         return normalized
 
+    @staticmethod
+    def _normalize_song_list(songs: object) -> list[dict]:
+        if not isinstance(songs, list):
+            return []
+        return [song for song in songs if isinstance(song, dict)]
+
     @classmethod
     def _extract_youtube_video_id(cls, value: str) -> str:
         raw = str(value or "").strip()
@@ -159,12 +165,19 @@ class Main(Star):
         return ""
 
     def _set_music_cache(self, key: str, songs: list[dict]) -> None:
+        normalized_songs = self._normalize_song_list(songs)
         self._set_lru_value(
-            self._music_cache, key, songs, max_size=self._MUSIC_CACHE_MAX_KEYS
+            self._music_cache,
+            key,
+            normalized_songs,
+            max_size=self._MUSIC_CACHE_MAX_KEYS,
         )
 
     def _get_music_cache(self, key: str) -> list[dict]:
-        songs = self._music_cache.get(key, [])
+        songs_raw = self._music_cache.get(key, [])
+        songs = self._normalize_song_list(songs_raw)
+        if songs != songs_raw:
+            self._music_cache[key] = songs
         self._touch_lru_key(self._music_cache, key)
         return songs
 
@@ -940,22 +953,18 @@ class Main(Star):
 
     def _format_search_results(self, songs: list[dict], platform: str) -> str:
         """格式化搜索结果"""
-        if not songs:
+        normalized_songs = self._normalize_song_list(songs)
+        if not normalized_songs:
             return f"未找到相关歌曲 ({platform})"
 
         lines = [f"**{platform} 搜索结果:**\n"]
-        for i, song in enumerate(songs, 1):
-            if not isinstance(song, dict):
-                continue
+        for i, song in enumerate(normalized_songs, 1):
             name = str(song.get("name", "") or "")
             artist_name = str(song.get("artist", "") or "")
             album_name = str(song.get("album", "") or "")
             artist = f" - {artist_name}" if artist_name else ""
             album = f" [{album_name}]" if album_name else ""
             lines.append(f"{i}. **{name or 'Unknown'}**{artist}{album}")
-
-        if len(lines) == 1:
-            return f"未找到有效歌曲数据 ({platform})"
 
         lines.append("\n使用 `/music play <序号>` 播放歌曲")
         lines.append("使用 `/music mode widget|link` 切换输出模式")
