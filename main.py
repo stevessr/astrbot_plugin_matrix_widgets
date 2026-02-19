@@ -392,7 +392,11 @@ class Main(Star):
 
             lines = ["**当前房间的小组件:**\n"]
             for w in widgets:
+                if not isinstance(w, dict):
+                    continue
                 content = w.get("content", {})
+                if not isinstance(content, dict):
+                    content = {}
                 widget_id = content.get("id") or w.get("state_key", "unknown")
                 name = content.get("name", "未命名")
                 widget_type = content.get("type", "unknown")
@@ -933,12 +937,17 @@ class Main(Star):
 
         lines = [f"**{platform} 搜索结果:**\n"]
         for i, song in enumerate(songs, 1):
+            if not isinstance(song, dict):
+                continue
             name = str(song.get("name", "") or "")
             artist_name = str(song.get("artist", "") or "")
             album_name = str(song.get("album", "") or "")
             artist = f" - {artist_name}" if artist_name else ""
             album = f" [{album_name}]" if album_name else ""
             lines.append(f"{i}. **{name or 'Unknown'}**{artist}{album}")
+
+        if len(lines) == 1:
+            return f"未找到有效歌曲数据 ({platform})"
 
         lines.append("\n使用 `/music play <序号>` 播放歌曲")
         lines.append("使用 `/music mode widget|link` 切换输出模式")
@@ -1012,7 +1021,8 @@ class Main(Star):
         songs = await self._search_spotify(track_id_or_url)
         if songs:
             self._set_music_cache(music_key, songs)
-            first_song_url = str(songs[0].get("url", "") or "")
+            first_song = songs[0] if isinstance(songs[0], dict) else {}
+            first_song_url = str(first_song.get("url", "") or "")
             yield event.plain_result(
                 f"已识别 Spotify 曲目\n"
                 f"使用 `/music play 1` 播放\n"
@@ -1070,6 +1080,9 @@ class Main(Star):
             return
 
         song = songs[index - 1]
+        if not isinstance(song, dict):
+            yield event.plain_result("缓存歌曲数据格式异常，请重新搜索")
+            return
         mode = self._get_music_mode(music_key, "widget")
         song_name = str(song.get("name", "未知歌曲") or "未知歌曲")
         song_artist = str(song.get("artist", "") or "")
@@ -1167,7 +1180,7 @@ class Main(Star):
             return
         music_key = self._build_music_context_key(event)
 
-        platform = platform.lower()
+        platform = str(platform or "").strip().lower()
         if platform in ("netease", "163", "网易"):
             songs = await self._search_netease(keyword)
             platform_name = "网易云音乐"
