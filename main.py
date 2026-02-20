@@ -18,8 +18,6 @@ from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star
 from astrbot.core.star.filter.permission import PermissionType
 
-from astrbot_plugin_matrix_adapter.utils import MatrixUtils
-
 
 class Main(Star):
     _MUSIC_RESULT_LIMIT = 10
@@ -47,6 +45,7 @@ class Main(Star):
         )
         self._music_http_semaphore = asyncio.Semaphore(self._MUSIC_HTTP_MAX_CONCURRENCY)
         self._music_http_session: aiohttp.ClientSession | None = None
+        self._matrix_utils_cls = None
 
     @staticmethod
     def _set_lru_value(
@@ -206,15 +205,32 @@ class Main(Star):
             await self._music_http_session.close()
         self._music_http_session = None
 
+    def _get_matrix_utils_cls(self):
+        if self._matrix_utils_cls is not None:
+            return self._matrix_utils_cls
+
+        try:
+            from astrbot_plugin_matrix_adapter.utils import MatrixUtils
+        except ImportError as e:
+            logger.debug(f"导入 MatrixUtils 失败：{e}")
+            return None
+
+        self._matrix_utils_cls = MatrixUtils
+        return MatrixUtils
+
     def _get_matrix_client(self, event: AstrMessageEvent):
         """获取 Matrix 客户端实例"""
         platform_name = str(event.get_platform_name() or "").strip().lower()
         if platform_name != "matrix":
             return None
 
+        matrix_utils_cls = self._get_matrix_utils_cls()
+        if matrix_utils_cls is None:
+            return None
+
         try:
             target_platform_id = str(event.get_platform_id() or "")
-            return MatrixUtils.get_matrix_client(self.context, target_platform_id)
+            return matrix_utils_cls.get_matrix_client(self.context, target_platform_id)
         except Exception as e:
             logger.debug(f"获取 Matrix 客户端失败：{e}")
 
@@ -303,7 +319,9 @@ class Main(Star):
         if not isinstance(preset, dict):
             return None
 
-        widget_type = str(preset.get("type", "") or "customwidget").strip() or "customwidget"
+        widget_type = (
+            str(preset.get("type", "") or "customwidget").strip() or "customwidget"
+        )
         if widget_type == "m.jitsi":
             widget_type = "jitsi"
         name_template = str(preset.get("name", "") or "").strip() or "Widget"
