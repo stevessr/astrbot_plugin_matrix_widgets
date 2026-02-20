@@ -18,6 +18,8 @@ from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star
 from astrbot.core.star.filter.permission import PermissionType
 
+from .music_providers import build_music_providers, get_music_provider_aliases
+
 
 class Main(Star):
     _MUSIC_RESULT_LIMIT = 10
@@ -45,6 +47,14 @@ class Main(Star):
         )
         self._music_http_semaphore = asyncio.Semaphore(self._MUSIC_HTTP_MAX_CONCURRENCY)
         self._music_http_session: aiohttp.ClientSession | None = None
+        self._music_provider_aliases = get_music_provider_aliases()
+        self._music_providers = build_music_providers(
+            result_limit=self._MUSIC_RESULT_LIMIT,
+            request_json=self._music_request_json,
+            normalize_keyword=self._normalize_music_keyword,
+            extract_spotify_track_id=self._extract_spotify_track_id,
+            invidious_endpoints=self._INVIDIOUS_SEARCH_ENDPOINTS,
+        )
         self._matrix_utils_cls = None
 
     @staticmethod
@@ -908,195 +918,25 @@ class Main(Star):
     def music_group(self):
         """音乐点歌命令组"""
 
-    async def _search_netease(self, keyword: str) -> list[dict]:
-        """网易云音乐搜索"""
-        keyword = self._normalize_music_keyword(keyword)
-        if not keyword:
-            return []
-        url = "https://music.163.com/api/search/get/web"
-        params = {
-            "s": keyword,
-            "type": 1,
-            "offset": 0,
-            "limit": self._MUSIC_RESULT_LIMIT,
-        }
-        headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-            "Referer": "https://music.163.com/",
-        }
-        data = await self._music_request_json("POST", url, data=params, headers=headers)
-        if not isinstance(data, dict):
-            return []
-        result_data = data.get("result", {})
-        if not isinstance(result_data, dict):
-            return []
-        songs = result_data.get("songs", [])
-        if not isinstance(songs, list):
-            return []
-        results: list[dict] = []
-        for song in songs[: self._MUSIC_RESULT_LIMIT]:
-            if not isinstance(song, dict):
-                continue
-            song_id = song.get("id")
-            if song_id is None:
-                continue
-            artists = song.get("artists", [])
-            artist_text = ""
-            if isinstance(artists, list):
-                artist_text = "/".join(
-                    str(artist.get("name", "") or "")
-                    for artist in artists
-                    if isinstance(artist, dict)
-                )
-            album_data = song.get("album", {})
-            album_name = (
-                str(album_data.get("name", "") or "")
-                if isinstance(album_data, dict)
-                else ""
-            )
-            results.append(
-                {
-                    "id": str(song_id),
-                    "name": song.get("name", ""),
-                    "artist": artist_text,
-                    "album": album_name,
-                    "platform": "netease",
-                    "url": f"https://music.163.com/#/song?id={song_id}",
-                    "embed_url": (
-                        "https://music.163.com/outchain/player?"
-                        f"type=2&id={song_id}&auto=1&height=66"
-                    ),
-                }
-            )
-        return results
+    def _resolve_music_provider(self, platform_input: str):
+        normalized = str(platform_input or "").strip().lower()
+        if not normalized:
+            return None
+        provider_key = self._music_provider_aliases.get(normalized)
+        if not provider_key:
+            return None
+        return self._music_providers.get(provider_key)
 
-    async def _search_qq(self, keyword: str) -> list[dict]:
-        """QQ 音乐搜索"""
-        keyword = self._normalize_music_keyword(keyword)
-        if not keyword:
-            return []
-        url = "https://c.y.qq.com/soso/fcgi-bin/client_search_cp"
-        params = {
-            "w": keyword,
-            "format": "json",
-            "p": 1,
-            "n": self._MUSIC_RESULT_LIMIT,
-        }
-        headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-            "Referer": "https://y.qq.com/",
-        }
-        data = await self._music_request_json(
-            "GET", url, params=params, headers=headers
-        )
-        if not isinstance(data, dict):
-            return []
-        data_block = data.get("data", {})
-        if not isinstance(data_block, dict):
-            return []
-        song_block = data_block.get("song", {})
-        if not isinstance(song_block, dict):
-            return []
-        songs = song_block.get("list", [])
-        if not isinstance(songs, list):
-            return []
-        results: list[dict] = []
-        for song in songs[: self._MUSIC_RESULT_LIMIT]:
-            if not isinstance(song, dict):
-                continue
-            song_mid = song.get("songmid")
-            if not song_mid:
-                continue
-            singers = song.get("singer", [])
-            singer_text = ""
-            if isinstance(singers, list):
-                singer_text = "/".join(
-                    str(singer.get("name", "") or "")
-                    for singer in singers
-                    if isinstance(singer, dict)
-                )
-            results.append(
-                {
-                    "id": song_mid,
-                    "name": song.get("songname", ""),
-                    "artist": singer_text,
-                    "album": song.get("albumname", ""),
-                    "platform": "qq",
-                    "url": f"https://y.qq.com/n/ryqq/songDetail/{song_mid}",
-                    "embed_url": (
-                        f"https://i.y.qq.com/v8/playsong.html?songmid={song_mid}&type=0"
-                    ),
-                }
-            )
-        return results
-
-    async def _search_youtube(self, keyword: str) -> list[dict]:
-        """YouTube 音乐搜索 (使用 Invidious API)"""
-        keyword = self._normalize_music_keyword(keyword)
-        if not keyword:
-            return []
-        params = {
-            "q": keyword,
-            "type": "video",
-        }
-        headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-        }
-        data: list | dict | None = None
-        for endpoint in self._INVIDIOUS_SEARCH_ENDPOINTS:
-            data = await self._music_request_json(
-                "GET", endpoint, params=params, headers=headers
-            )
-            if isinstance(data, list):
-                break
-            logger.debug(f"Invidious endpoint unavailable: {endpoint}")
-        if not isinstance(data, list):
-            return []
-        results: list[dict] = []
-        for video in data[: self._MUSIC_RESULT_LIMIT]:
-            if not isinstance(video, dict):
-                continue
-            if video.get("type") != "video":
-                continue
-            video_id = video.get("videoId")
-            if not video_id:
-                continue
-            results.append(
-                {
-                    "id": video_id,
-                    "name": video.get("title", ""),
-                    "artist": video.get("author", ""),
-                    "album": "",
-                    "platform": "youtube",
-                    "url": f"https://www.youtube.com/watch?v={video_id}",
-                    "embed_url": f"https://www.youtube.com/embed/{video_id}",
-                }
-            )
-        return results
-
-    async def _search_spotify(self, keyword: str) -> list[dict]:
-        """Spotify 搜索 (使用公开 embed 链接)"""
-        keyword = self._normalize_music_keyword(keyword)
-        if not keyword:
-            return []
-        # Spotify 不提供公开 API，使用搜索结果页面
-        # 这里只提供直接输入 track ID 的方式
-        # 如果输入看起来像 Spotify URL 或 track ID，直接返回
-        track_id = self._extract_spotify_track_id(keyword)
-
-        if track_id:
-            return [
-                {
-                    "id": track_id,
-                    "name": f"Spotify Track: {track_id}",
-                    "artist": "",
-                    "album": "",
-                    "platform": "spotify",
-                    "url": f"https://open.spotify.com/track/{track_id}",
-                    "embed_url": f"https://open.spotify.com/embed/track/{track_id}",
-                }
-            ]
-        return []
+    async def _search_music(
+        self,
+        provider_key: str,
+        keyword: str,
+    ) -> tuple[list[dict], str]:
+        provider = self._resolve_music_provider(provider_key)
+        if provider is None:
+            return [], ""
+        songs = await provider.search(keyword)
+        return self._normalize_song_list(songs), str(provider.display_name or provider_key)
 
     def _format_search_results(self, songs: list[dict], platform: str) -> str:
         """格式化搜索结果"""
@@ -1131,9 +971,9 @@ class Main(Star):
             yield event.plain_result("关键词不能为空")
             return
         music_key = self._build_music_context_key(event)
-        songs = await self._search_netease(keyword)
+        songs, platform_name = await self._search_music("netease", keyword)
         self._set_music_cache(music_key, songs)
-        yield event.plain_result(self._format_search_results(songs, "网易云音乐"))
+        yield event.plain_result(self._format_search_results(songs, platform_name))
 
     @music_group.command("qq")
     async def music_qq(self, event: AstrMessageEvent, keyword: str):
@@ -1149,9 +989,9 @@ class Main(Star):
             yield event.plain_result("关键词不能为空")
             return
         music_key = self._build_music_context_key(event)
-        songs = await self._search_qq(keyword)
+        songs, platform_name = await self._search_music("qq", keyword)
         self._set_music_cache(music_key, songs)
-        yield event.plain_result(self._format_search_results(songs, "QQ 音乐"))
+        yield event.plain_result(self._format_search_results(songs, platform_name))
 
     @music_group.command("youtube")
     async def music_youtube(self, event: AstrMessageEvent, keyword: str):
@@ -1167,9 +1007,9 @@ class Main(Star):
             yield event.plain_result("关键词不能为空")
             return
         music_key = self._build_music_context_key(event)
-        songs = await self._search_youtube(keyword)
+        songs, platform_name = await self._search_music("youtube", keyword)
         self._set_music_cache(music_key, songs)
-        yield event.plain_result(self._format_search_results(songs, "YouTube"))
+        yield event.plain_result(self._format_search_results(songs, platform_name))
 
     @music_group.command("spotify")
     async def music_spotify(self, event: AstrMessageEvent, track_id_or_url: str):
@@ -1182,7 +1022,7 @@ class Main(Star):
             /music spotify https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC
         """
         music_key = self._build_music_context_key(event)
-        songs = await self._search_spotify(track_id_or_url)
+        songs, _ = await self._search_music("spotify", track_id_or_url)
         if songs:
             self._set_music_cache(music_key, songs)
             first_song = songs[0] if isinstance(songs[0], dict) else {}
@@ -1345,21 +1185,14 @@ class Main(Star):
         music_key = self._build_music_context_key(event)
 
         platform = str(platform or "").strip().lower()
-        if platform in ("netease", "163", "网易"):
-            songs = await self._search_netease(keyword)
-            platform_name = "网易云音乐"
-        elif platform in ("qq", "qqmusic", "腾讯"):
-            songs = await self._search_qq(keyword)
-            platform_name = "QQ 音乐"
-        elif platform in ("youtube", "yt", "ytb"):
-            songs = await self._search_youtube(keyword)
-            platform_name = "YouTube"
-        else:
+        provider = self._resolve_music_provider(platform)
+        if provider is None or str(provider.key or "") == "spotify":
             yield event.plain_result(
                 f"不支持的平台：{platform}\n支持的平台：netease, qq, youtube"
             )
             return
 
+        songs, platform_name = await self._search_music(provider.key, keyword)
         self._set_music_cache(music_key, songs)
         yield event.plain_result(self._format_search_results(songs, platform_name))
 
