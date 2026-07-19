@@ -4,3 +4,5 @@ desc: Matrix 小组件管理插件，提供在 Matrix 房间中添加、删除�
 author: stevessr
 version: 0.1.0
 repo: https://github.com/stevessr/astrbot_plugin_matrix_widgets
+support_platforms:
+  - matrix
