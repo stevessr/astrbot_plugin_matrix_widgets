@@ -22,6 +22,8 @@ from .music_providers import build_music_providers, get_music_provider_aliases
 
 
 class Main(Star):
+    """Matrix 小组件管理插件。"""
+
     _MUSIC_RESULT_LIMIT = 10
     _MUSIC_HTTP_TIMEOUT_SECONDS = 10
     _MUSIC_HTTP_MAX_RETRIES = 2
